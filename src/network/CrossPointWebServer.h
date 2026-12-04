@@ -156,6 +156,15 @@ class CrossPointWebServer {
   void handlePostWifiNetwork();
   void handleDeleteWifiNetwork();
 
+  // Remote control
+  void handleFirmwareFlash();  // POST /api/firmware {"path"} -> flash an SD image, then restart
+  void handleGetReadAny() const;
+  void handlePostReadAny();
+  void handleReadAnyTest();  // POST /api/readany/test -> one request with the stored config
+  void sendReadAnyConfig() const;
+  // Set after a successful flash reply; handleClient() then restarts.
+  bool restartPending = false;
+
   // Missing or malformed JSON sends a 400 response and returns false.
   bool readJsonBody(JsonDocument& out) const;
   void sendJson(const JsonDocument& doc) const;

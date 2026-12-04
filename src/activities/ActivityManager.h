@@ -4,9 +4,11 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,11 @@ class ActivityManager {
   std::unique_ptr<Activity> pendingActivity;
   enum class PendingAction { None, Push, Pop, Replace, ReplaceForSleep };
   PendingAction pendingAction = PendingAction::None;
+
+  // The result can outlive the reader that posted it. Guarded by RenderLock.
+  std::array<char, 64> bottomNotice{};
+  std::optional<uint32_t> bottomNoticeShownAt;
+  bool bottomNoticePainted = false;
 
   // Task to render and display the activity
   TaskHandle_t renderTaskHandle = nullptr;
@@ -133,6 +140,9 @@ class ActivityManager {
   // Trigger a render and block until it completes.
   // Must NOT be called from the render task or while holding a RenderLock.
   void requestUpdateAndWait();
+  // Called on the main task with RenderLock held. Copies the text.
+  void showBottomNotice(const char* message);
+  bool isEnteringSleep() const { return pendingAction == PendingAction::ReplaceForSleep; }
 };
 
 extern ActivityManager activityManager;  // singleton, to be defined in main.cpp

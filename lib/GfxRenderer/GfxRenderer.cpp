@@ -780,12 +780,6 @@ void GfxRenderer::drawVisualText(const int fontId, const int resolvedFontId, con
   if (resolvedFontId != fontId) {
     yPos += (getLineHeight(fontId) - getLineHeight(resolvedFontId)) / 2;
   }
-  int lastBaseX = x;
-  int lastBaseLeft = 0;
-  int lastBaseWidth = 0;
-  int lastBaseTop = 0;
-  int32_t prevAdvanceFP = 0;  // 12.4 fixed-point: prev glyph's advance + next kern for snap
-
   if (fontCacheManager_ && fontCacheManager_->isScanning()) {
     fontCacheManager_->recordText(renderedText, resolvedFontId, style);
     return;
@@ -801,6 +795,24 @@ void GfxRenderer::drawVisualText(const int fontId, const int resolvedFontId, con
   if (resolvedFontId != fontId || font.hasGlyphFallback()) {
     ensureSdGlyphsResident(resolvedFontId, renderedText, style, false);
   }
+
+  drawVisualText(font, x, yPos, renderedText, shapedText, black, style, tracking);
+}
+
+void GfxRenderer::drawPlainText(const EpdFontFamily& font, const int x, const int y, const char* text, const bool black,
+                                const EpdFontFamily::Style style) const {
+  if (!text || !*text) return;
+  drawVisualText(font, x, y + font.getData(EpdFontFamily::REGULAR)->ascender, text, false, black, style, 0);
+}
+
+void GfxRenderer::drawVisualText(const EpdFontFamily& font, const int x, const int yPos, const char* renderedText,
+                                 const bool shapedText, const bool black, const EpdFontFamily::Style style,
+                                 const int8_t tracking) const {
+  int lastBaseX = x;
+  int lastBaseLeft = 0;
+  int lastBaseWidth = 0;
+  int lastBaseTop = 0;
+  int32_t prevAdvanceFP = 0;  // 12.4 fixed-point: prev glyph's advance + next kern for snap
 
   const char* textCursor = renderedText;
   uint32_t cp;

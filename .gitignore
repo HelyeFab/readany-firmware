@@ -36,3 +36,6 @@ lib/EpdFont/scripts/output/
 sdkconfig.sticky
 sdkconfig.x4pro
 flake.*
+
+# Simulator SD-card scratch used for ReadAny sync testing
+fs_debug/

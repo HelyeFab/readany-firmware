@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -60,6 +62,10 @@
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "readany/ReadAnyClient.h"
+#include "readany/ReadAnyConfig.h"
+#include "readany/ReadAnyLink.h"
+#include "readany/ReadAnyWifi.h"
 #include "sync/SyncEngine.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
@@ -236,6 +242,24 @@ ClipSelectionActivity::Selection lookupReturnSelectionFor(const ClippingResult& 
   return {0, 0, clipping.startWordIndex, clipping.endWordIndex, true};
 }
 
+// progress_updated_at (epoch ms) of the last position this device read to, kept in the book cache.
+// FAT times are not set from the clock, so progress.bin cannot tell how old it is. 0 when absent.
+std::string readAnyStampPath(const Epub& epub) { return epub.getCachePath() + "/readany.bin"; }
+
+int64_t readReadAnyStamp(const Epub& epub) {
+  int64_t at = 0;
+  HalFile f;
+  if (Storage.openFileForRead("RDA", readAnyStampPath(epub), f) && f.read(&at, sizeof(at)) != sizeof(at)) at = 0;
+  return at;
+}
+
+void writeReadAnyStamp(const Epub& epub, const int64_t at) {
+  HalFile f;
+  if (!Storage.openFileForWrite("RDA", readAnyStampPath(epub), f) || f.write(&at, sizeof(at)) != sizeof(at)) {
+    LOG_ERR("RDA", "Could not save the progress time");
+  }
+}
+
 }  // namespace
 
 EpubReaderActivity::~EpubReaderActivity() {
@@ -345,7 +369,139 @@ bool EpubReaderActivity::loadBook() {
   if (!CLIPPINGS.loadForBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), "epub")) {
     LOG_ERR("CLIP", "Failed to load clippings for %s", epub->getPath().c_str());
   }
+  pullReadAnyProgress();
   return true;
+}
+
+namespace {
+const char* readAnyRequestError(const int status) {
+  return status == 401 || status == 403 ? tr(STR_READER_SYNC_AUTH_FAILED) : tr(STR_READER_SYNC_SERVER_UNREACHABLE);
+}
+
+void showReadAnyResult(const char* error, const int percent) {
+  if (error) {
+    activityManager.showBottomNotice(error);
+    return;
+  }
+  char message[48];
+  std::snprintf(message, sizeof(message), tr(STR_READER_SYNC_SUCCESS), percent);
+  activityManager.showBottomNotice(message);
+}
+
+bool joinReadAnyWifi(GfxRenderer& renderer) {
+  const auto orientation = renderer.getOrientation();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+  renderer.waitRefreshComplete();
+  GUI.drawPopup(renderer, tr(STR_READER_SYNC_CONNECTING), true);
+  renderer.waitRefreshComplete();
+  renderer.setOrientation(orientation);
+  return readanywifi::joinSaved();
+}
+}  // namespace
+
+void EpubReaderActivity::pullReadAnyProgress() {
+  readAnyBookId = readanylink::bookIdFor(epub->getPath());
+  if (readAnyBookId.empty()) return;
+  readAnyOpenPercent = bookPercentFor(chapterPosition());
+
+  std::vector<ReadAnyPeerProgress> one;
+  {
+    RenderLock lock;
+    if (READANY_CONFIG.getBaseUrl().empty()) {
+      showReadAnyResult(tr(STR_READER_SYNC_NO_SERVER), 0);
+      return;
+    }
+    const bool ownWifi = WiFi.status() != WL_CONNECTED;
+    if (ownWifi && !joinReadAnyWifi(renderer)) {
+      showReadAnyResult(tr(STR_READER_SYNC_NO_WIFI), 0);
+      return;
+    }
+
+    one.resize(1);
+    one[0].id = readAnyBookId;
+    const char* error = nullptr;
+    {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+      GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+      ReadAnyClient client;
+      if (!client.ready()) {
+        error = tr(STR_READER_SYNC_NO_MEMORY);
+      } else if (!client.fetchPeerProgress(one)) {
+        LOG_ERR("RDA", "Pull failed (HTTP %d)", client.lastStatus());
+        error = readAnyRequestError(client.lastStatus());
+      }
+    }
+    if (ownWifi) readanywifi::release();
+    if (error) {
+      showReadAnyResult(error, 0);
+      return;
+    }
+  }
+
+  int percent = readAnyOpenPercent;
+  if (one[0].found) {
+    peerProgressUpdatedAt = one[0].progressUpdatedAt;
+    const double peerPercent = one[0].progress * 100.0;
+    const int64_t localAt = readReadAnyStamp(*epub);
+    if (peerProgressUpdatedAt > localAt && std::fabs(peerPercent - readAnyOpenPercent) > 0.5) {
+      percent = static_cast<int>(std::lround(peerPercent));
+      // The jump settles on render. Keep the push baseline at the position actually reached.
+      jumpToPercent(percent);
+    }
+  }
+  RenderLock lock;
+  showReadAnyResult(nullptr, percent);
+}
+
+void EpubReaderActivity::pushReadAnyProgress(const bool allowJoin) {
+  if (readAnyPushed || readAnyBookId.empty() || !epub || !pageRendered.load(std::memory_order_acquire)) return;
+  readAnyPushed = true;
+  const bool atEnd = isAtEndOfBook();
+  const auto position = chapterPosition();
+  const int percent = atEnd ? 100 : bookPercentFor(position);
+  if (percent == readAnyOpenPercent || (currentSpineIndex == readAnyOpenSpine && position.pageIndex == readAnyOpenPage))
+    return;
+
+  const auto report = [&](const char* error) {
+    if (allowJoin) showReadAnyResult(error, percent);
+  };
+  auto at = ReadAnyClient::nextProgressUpdatedAt(peerProgressUpdatedAt);
+  // Preserve the local timestamp even when no server or network is available.
+  if (at > 0) writeReadAnyStamp(*epub, at);
+  if (READANY_CONFIG.getBaseUrl().empty()) {
+    report(tr(STR_READER_SYNC_NO_SERVER));
+    return;
+  }
+  const bool ownWifi = WiFi.status() != WL_CONNECTED;
+  if (ownWifi && (!allowJoin || !joinReadAnyWifi(renderer))) {
+    report(tr(STR_READER_SYNC_NO_WIFI));
+    return;
+  }
+
+  const char* error = nullptr;
+  if (at <= 0) {
+    // A join starts SNTP. Check again without adding a separate network wait.
+    at = ReadAnyClient::nextProgressUpdatedAt(peerProgressUpdatedAt);
+    if (at > 0) writeReadAnyStamp(*epub, at);
+  }
+  if (at <= 0) {
+    LOG_INF("RDA", "Push skipped: clock untrusted");
+    error = tr(STR_READER_SYNC_CLOCK_NOT_READY);
+  } else {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+    ReadAnyClient client;
+    if (!client.ready()) {
+      error = tr(STR_READER_SYNC_NO_MEMORY);
+    } else if (!client.pushProgress(readAnyBookId, percent / 100.0, "", at)) {
+      LOG_ERR("RDA", "Push failed (HTTP %d)", client.lastStatus());
+      error = readAnyRequestError(client.lastStatus());
+    }
+  }
+  if (ownWifi) readanywifi::release();
+  report(error);
 }
 
 ChapterPosition EpubReaderActivity::chapterPosition() const {
@@ -1461,6 +1617,8 @@ bool EpubReaderActivity::launchKOReaderSync() {
     requestUpdate();
     return true;
   }
+  // This handoff still holds the chapter and can have Bluetooth running.
+  pushReadAnyProgress(false);
 
   LOG_DBG("KOSync", "Releasing epub for sync (heap before: %u)", (unsigned)ESP.getFreeHeap());
   {
@@ -2058,6 +2216,12 @@ void EpubReaderActivity::renderBook() {
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft);
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
     lastRenderCompleteMs = millis();
+    if (!readAnyBookId.empty() && !pageRendered.load(std::memory_order_relaxed)) {
+      const auto position = chapterPosition();
+      readAnyOpenPercent = bookPercentFor(position);
+      readAnyOpenSpine = currentSpineIndex;
+      readAnyOpenPage = position.pageIndex;
+    }
     markPageRendered();
   }
 
@@ -2120,6 +2284,7 @@ void EpubReaderActivity::renderBook() {
 }
 
 void EpubReaderActivity::onEndOfBookRendered() {
+  if (!readAnyBookId.empty() && !pageRendered.load(std::memory_order_relaxed)) readAnyOpenPercent = 100;
   automaticPageTurnActive = false;
   if (pendingSyncSaveError) {
     pendingSyncSaveError = false;
@@ -3512,6 +3677,14 @@ void EpubReaderActivity::restoreSavedPosition() {
     section.reset();
   }
   requestUpdate();
+}
+
+void EpubReaderActivity::onExit() {
+  // Pushed after the base class releases the font caches, for heap.
+  // ActivityManager holds the render lock here. Covers going home, back, and sleep.
+  ReaderActivity::onExit();
+  // Sleep owns its Wi-Fi session and can retain the final reading frame.
+  pushReadAnyProgress(!activityManager.isEnteringSleep());
 }
 
 void EpubReaderActivity::prepareForSleep() {

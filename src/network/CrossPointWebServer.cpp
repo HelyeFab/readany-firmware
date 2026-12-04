@@ -24,6 +24,7 @@
 #include <WolfsslCrypto.h>
 #include <base64.h>
 #include <esp_efuse.h>
+#include <esp_ota_ops.h>
 #include <esp_efuse_table.h>
 #include <fcntl.h>
 #include <lwip/sockets.h>
@@ -40,6 +41,7 @@
 
 #include "ClippingStore.h"
 #include "CrossPointSettings.h"
+#include "FirmwareFlasher.h"
 #include "FontInstaller.h"
 #include "OpdsServerStore.h"
 #include "ProtectedPaths.h"
@@ -49,6 +51,7 @@
 #include "WifiCredentialStore.h"
 #include "WifiPowerSaveGuard.h"
 #include "activities/RenderLock.h"
+#include "readany/ReadAnyConfig.h"
 #include "html/FilesPageHtml.generated.h"
 #include "html/FontsPageHtml.generated.h"
 #include "html/HomePageHtml.generated.h"
@@ -361,6 +364,11 @@ class CrossPointWebServer::RouteHandler final : public RequestHandler {
         {"/api/wifi", HTTP_GET, [](S& s) { s.handleGetWifiNetworks(); }, nullptr},
         {"/api/wifi", HTTP_POST, [](S& s) { s.handlePostWifiNetwork(); }, nullptr},
         {"/api/wifi/delete", HTTP_POST, [](S& s) { s.handleDeleteWifiNetwork(); }, nullptr},
+
+        {"/api/firmware", HTTP_POST, [](S& s) { s.handleFirmwareFlash(); }, nullptr},
+        {"/api/readany", HTTP_GET, [](S& s) { s.handleGetReadAny(); }, nullptr},
+        {"/api/readany", HTTP_POST, [](S& s) { s.handlePostReadAny(); }, nullptr},
+        {"/api/readany/test", HTTP_POST, [](S& s) { s.handleReadAnyTest(); }, nullptr},
     };
     for (const Route& route : ROUTES) {
       if (route.method == method && uri == route.path) return &route;
@@ -602,6 +610,14 @@ void CrossPointWebServer::handleClient() {
   }
 
   server->handleClient();
+  if (restartPending) {
+    // The flash reply was written in the handler; let it reach the browser.
+    server->client().stop();
+    LOG_INF("WEB", "Firmware flashed, restarting");
+    delay(500);
+    ESP.restart();
+    return;
+  }
   // WebServer otherwise keeps the last request's argument strings allocated
   // until another request arrives. They are no longer observable once its
   // handler returns, so release them now instead of retaining a JSON body.
@@ -2086,6 +2102,238 @@ void CrossPointWebServer::handleDeleteWifiNetwork() {
 
   LOG_DBG("WEB", "Deleted Wi-Fi network at index %d (SSID: %s)", idx, ssid->c_str());
   server->send(200, "text/plain", "OK");
+}
+
+// ---- Remote control: firmware flash and ReadAny config ----
+
+namespace {
+
+// The flash runs inside one request, so a second one cannot normally be
+// dispatched meanwhile; the flag also refuses one after a successful flash.
+bool firmwareFlashInProgress = false;
+
+constexpr size_t FIRMWARE_PATH_MAX = 255;
+constexpr size_t READANY_FIELD_MAX = 512;
+// Overall bound for the connection test; each network wait is bounded too.
+constexpr uint32_t READANY_TEST_TIMEOUT_MS = 6000;
+constexpr uint32_t READANY_TEST_WAIT_MS = 4000;
+
+void sendJsonStatus(WebServer& server, const int code, const JsonDocument& doc) {
+  String out;
+  serializeJson(doc, out);
+  server.send(code, "application/json", out);
+}
+
+void sendJsonError(WebServer& server, const int code, const char* error) {
+  JsonDocument doc;
+  doc["ok"] = false;
+  doc["error"] = error;
+  sendJsonStatus(server, code, doc);
+}
+
+bool isFlashablePath(const std::string& path) {
+  if (path.empty() || path.size() > FIRMWARE_PATH_MAX || path[0] != '/') return false;
+  if (path.find("..") != std::string::npos) return false;
+  if (path.size() < 5) return false;
+  std::string ext = path.substr(path.size() - 4);
+  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+  return ext == ".bin";
+}
+
+}  // namespace
+
+void CrossPointWebServer::handleFirmwareFlash() {
+  if (firmwareFlashInProgress || restartPending) {
+    sendJsonError(*server, 409, "flash in progress");
+    return;
+  }
+  if (wsUploadInProgress) {
+    sendJsonError(*server, 409, "upload in progress");
+    return;
+  }
+
+  std::string path;
+  if (server->hasArg("plain")) {
+    JsonDocument req;
+    if (deserializeJson(req, server->arg("plain")) != DeserializationError::Ok) {
+      sendJsonError(*server, 400, "bad json");
+      return;
+    }
+    path = req["path"] | "";
+  }
+  if (path.empty()) path = server->arg("path").c_str();
+  releaseRequestArguments(server.get());
+
+  if (!isFlashablePath(path)) {
+    sendJsonError(*server, 400, "invalid path");
+    return;
+  }
+  if (!Storage.exists(path.c_str())) {
+    sendJsonError(*server, 404, "not found");
+    return;
+  }
+
+  const esp_partition_t* dest = esp_ota_get_next_update_partition(nullptr);
+  if (!dest) {
+    sendJsonError(*server, 500, firmware_flash::resultName(firmware_flash::Result::NO_PARTITION));
+    return;
+  }
+
+  firmwareFlashInProgress = true;
+  ScopedCleanup clearFlag{[] { firmwareFlashInProgress = false; }};
+
+  // Reads the whole image; feed the watchdog through it like the flash below.
+  resetTaskWatchdogIfSubscribed();
+  const auto validation = firmware_flash::validateImageFile(path.c_str(), dest->size);
+  resetTaskWatchdogIfSubscribed();
+  if (validation != firmware_flash::Result::OK) {
+    LOG_ERR("WEB", "Firmware %s rejected: %s", path.c_str(), firmware_flash::resultName(validation));
+    sendJsonError(*server, 400, firmware_flash::resultName(validation));
+    return;
+  }
+
+  suspendTransferServices();
+  LOG_INF("WEB", "Flashing %s", path.c_str());
+  const auto result = firmware_flash::flashFromSdPath(
+      path.c_str(), [](size_t, size_t, void*) { resetTaskWatchdogIfSubscribed(); }, nullptr,
+      /*alreadyValidated=*/true);
+  if (result != firmware_flash::Result::OK) {
+    LOG_ERR("WEB", "Flash of %s failed: %s", path.c_str(), firmware_flash::resultName(result));
+    resumeTransferServices();
+    sendJsonError(*server, 500, firmware_flash::resultName(result));
+    return;
+  }
+
+  // handleClient() restarts once this reply is out.
+  restartPending = true;
+  server->send(200, "application/json", "{\"ok\":true}");
+}
+
+void CrossPointWebServer::sendReadAnyConfig() const {
+  JsonDocument doc;
+  doc["baseUrl"] = READANY_CONFIG.getBaseUrl();
+  doc["username"] = READANY_CONFIG.getUsername();
+  doc["remoteFolder"] = READANY_CONFIG.getRemoteFolder();
+  doc["allowInsecure"] = READANY_CONFIG.getAllowInsecure();
+  doc["deviceId"] = READANY_CONFIG.getDeviceId();
+  // Never expose the password, only whether one is set.
+  doc["hasPassword"] = !READANY_CONFIG.getPassword().empty();
+  sendJson(doc);
+}
+
+void CrossPointWebServer::handleGetReadAny() const { sendReadAnyConfig(); }
+
+void CrossPointWebServer::handlePostReadAny() {
+  JsonDocument req;
+  if (!readJsonBody(req)) return;
+
+  // Each field is optional; a present one must be a string (a bool for allowInsecure).
+  const auto readString = [&req](const char* key, std::string& out, bool& bad) {
+    const JsonVariantConst v = req[key];
+    if (v.isNull()) return false;
+    if (!v.is<const char*>() || strlen(v.as<const char*>()) > READANY_FIELD_MAX) {
+      bad = true;
+      return false;
+    }
+    out = v.as<const char*>();
+    return true;
+  };
+
+  bool bad = false;
+  std::string url = READANY_CONFIG.getBaseUrl();
+  std::string user = READANY_CONFIG.getUsername();
+  std::string pass;
+  std::string folder;
+  readString("baseUrl", url, bad);
+  readString("username", user, bad);
+  const bool newPassword = readString("password", pass, bad) && !pass.empty();
+  const bool newFolder = readString("remoteFolder", folder, bad);
+  const JsonVariantConst insecure = req["allowInsecure"];
+  if (!insecure.isNull() && !insecure.is<bool>()) bad = true;
+  if (bad) {
+    sendJsonError(*server, 400, "invalid field");
+    return;
+  }
+
+  READANY_CONFIG.setServer(url, user, newPassword ? pass : READANY_CONFIG.getPassword());
+  if (newFolder) READANY_CONFIG.setRemoteFolder(folder);
+  if (!insecure.isNull()) READANY_CONFIG.setAllowInsecure(insecure.as<bool>());
+  if (!READANY_CONFIG.save()) {
+    sendJsonError(*server, 500, "save failed");
+    return;
+  }
+  LOG_DBG("WEB", "Saved ReadAny config");
+  sendReadAnyConfig();
+}
+
+void CrossPointWebServer::handleReadAnyTest() {
+  const auto fail = [this](const int code, const char* error, const int http) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = error;
+    doc["http"] = http;
+    sendJsonStatus(*server, code, doc);
+  };
+
+  if (READANY_CONFIG.getBaseUrl().empty()) {
+    fail(400, "not configured", -1);
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    fail(503, "no internet connection", -1);
+    return;
+  }
+  releaseRequestArguments(server.get());
+
+  suspendTransferServices();
+  ScopedCleanup resumeServices{[this] { resumeTransferServices(); }};
+  // Same floor as ReadAnyClient::ready(): below it the TLS handshake fails anyway.
+  const auto heap = HalMemory::getDefaultHeap();
+  if (heap.freeBytes < 40000 || heap.largestBlockBytes < 20000) {
+    fail(503, "not enough memory", -1);
+    return;
+  }
+
+  // The first request a sync makes. ReadAnyClient is not used here: its 15 s
+  // timeout cannot be shortened, and on C3 its buffer needs the framebuffer.
+  const std::string root = READANY_CONFIG.getRootUrl();
+  int code = -1;
+  bool complete = false;
+  {
+    freeink::SecureHttpClient http;
+    http.setInsecure();  // ReadAnyClient does the same
+    http.setTimeout(READANY_TEST_WAIT_MS);
+    if (!http.begin(root + "/sync/index.json")) {
+      fail(400, "invalid url", -1);
+      return;
+    }
+    http.setBasicAuth(READANY_CONFIG.getUsername(), READANY_CONFIG.getPassword());
+    const unsigned long start = millis();
+    code = http.sendRequest(
+        "GET", nullptr, 0, [](const uint8_t*, size_t) { return true; },
+        [start] {
+          resetTaskWatchdogIfSubscribed();
+          return millis() - start > READANY_TEST_TIMEOUT_MS;
+        });
+    complete = http.responseComplete();
+  }
+
+  if (code < 0) {
+    fail(502, "connection failed", -1);
+  } else if (code == 401 || code == 403) {
+    fail(502, "authentication failed", code);
+  } else if (code == 404) {
+    fail(502, "sync/index.json not found; check remoteFolder", code);
+  } else if (code < 200 || code >= 300) {
+    fail(502, "unexpected HTTP status", code);
+  } else if (!complete) {
+    fail(502, "incomplete response", code);
+  } else {
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["root"] = root;
+    sendJson(doc);
+  }
 }
 
 // ---------------------------------------------------------------------------

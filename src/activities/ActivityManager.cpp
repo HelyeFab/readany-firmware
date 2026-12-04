@@ -10,6 +10,7 @@
 #include <VectorFontSupport.h>
 
 #include <algorithm>
+#include <cstdio>
 
 #include "Activity.h"
 #include "CrossPointSettings.h"
@@ -20,6 +21,7 @@
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
 #include "components/HeaderBackTapTarget.h"
+#include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
@@ -35,6 +37,8 @@
 #include "util/BmpViewerActivity.h"
 #include "util/FrontlightPanelActivity.h"
 #include "util/FullScreenMessageActivity.h"
+
+static constexpr uint32_t BOTTOM_NOTICE_MS = 3000;
 
 static portMUX_TYPE activityManagerSpinlock = portMUX_INITIALIZER_UNLOCKED;
 
@@ -90,6 +94,14 @@ void ActivityManager::renderTaskLoop() {
       display.setInverted(SETTINGS.screenInverted != 0);
       const uint32_t renderingVisit = screenVisit;
       currentActivity->render(std::move(lock));
+      bottomNoticePainted = false;
+      if (bottomNotice[0] && !currentActivity->requiresExclusiveStorageLoop() &&
+          (!bottomNoticeShownAt || static_cast<uint32_t>(millis() - *bottomNoticeShownAt) < BOTTOM_NOTICE_MS)) {
+        renderer.waitRefreshComplete();
+        GUI.drawPopup(renderer, bottomNotice.data(), true);
+        bottomNoticePainted = true;
+        if (!bottomNoticeShownAt) bottomNoticeShownAt = millis();
+      }
       paintedVisit.store(renderingVisit, std::memory_order_release);
     }
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
@@ -105,6 +117,17 @@ void ActivityManager::renderTaskLoop() {
 }
 
 void ActivityManager::loop() {
+  // Only the main task writes the message. The render task starts the timer after the first paint.
+  if (bottomNotice[0]) {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock() && bottomNoticeShownAt &&
+        static_cast<uint32_t>(millis() - *bottomNoticeShownAt) >= BOTTOM_NOTICE_MS) {
+      bottomNotice[0] = '\0';
+      bottomNoticeShownAt.reset();
+      requestUpdate();
+    }
+  }
+
 #if CROSSPOINT_VECTOR_FONTS
   if (sdFontSystem.uiTtfFailed()) {
     RenderLock lock(RenderLock::Mode::Try);
@@ -360,6 +383,15 @@ void ActivityManager::goToReader(std::string path, const bool allowFastInitialRe
 }
 
 void ActivityManager::goToSleep(bool fromTimeout) {
+  bool noticePainted;
+  {
+    RenderLock lock;
+    bottomNotice[0] = '\0';
+    bottomNoticeShownAt.reset();
+    noticePainted = bottomNoticePainted;
+  }
+  // Quick Resume and transparent sleep modes retain the outgoing frame.
+  if (noticePainted) requestUpdateAndWait();
   replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput, fromTimeout));
   if (pendingAction == PendingAction::Replace) pendingAction = PendingAction::ReplaceForSleep;
   loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
@@ -499,6 +531,13 @@ void ActivityManager::requestUpdate(bool immediate) {
     requestedUpdate = true;
   }
 }
+void ActivityManager::showBottomNotice(const char* message) {
+  assert(xSemaphoreGetMutexHolder(renderingMutex) == xTaskGetCurrentTaskHandle());
+  std::snprintf(bottomNotice.data(), bottomNotice.size(), "%s", message);
+  bottomNoticeShownAt.reset();
+  requestUpdate();
+}
+
 void ActivityManager::requestUpdateAndWait() {
   if (!renderTaskHandle) {
     return;

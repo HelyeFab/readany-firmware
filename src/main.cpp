@@ -47,6 +47,7 @@
 #include "KOReaderCredentialStore.h"
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
+#include "readany/ReadAnyConfig.h"
 #include "OpdsServerStore.h"
 #include "OpdsTokenStore.h"
 #include "RecentBooksStore.h"
@@ -792,6 +793,9 @@ void setup() {
   RECENT_BOOKS.loadFromFile();
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
   KOREADER_STORE.loadFromFile();
+  // ReadAny's config is a plain PersistableStore: getInstance() does not read the file,
+  // so load it once here. Screens that re-read it do so on purpose.
+  READANY_CONFIG.loadFromFile();
   OPDS_STORE.loadFromFile();
   OPDS_TOKENS.loadFromFile();
   LCP_PASSPHRASES.loadFromFile();

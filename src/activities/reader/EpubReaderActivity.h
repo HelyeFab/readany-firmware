@@ -255,6 +255,19 @@ class EpubReaderActivity final : public ReaderActivity {
   // failed Epub itself does not outlive loadBook().
   std::string loadProtectionError;
 
+  // ReadAny sync. The book id comes from the .anyid sidecar; empty means the book does not sync.
+  std::string readAnyBookId;
+  // The peer's progress_updated_at seen at open; a push must beat it.
+  int64_t peerProgressUpdatedAt = 0;
+  // Settled opening position. An estimate can change even when the page stays put.
+  int readAnyOpenPercent = -1;
+  int readAnyOpenSpine = -1;
+  int readAnyOpenPage = -1;
+  bool readAnyPushed = false;
+  void pullReadAnyProgress();
+  // Caller holds the render lock.
+  void pushReadAnyProgress(bool allowJoin);
+
   bool loadBook() override;
   bool handleLoadFailure() override;
   // Wi-Fi join + SNTP for a loan whose date could not be verified, then a
@@ -273,6 +286,7 @@ class EpubReaderActivity final : public ReaderActivity {
       : ReaderActivity("EpubReader", renderer, mappedInput, std::move(bookPath), allowFastInitialRefresh) {}
   ~EpubReaderActivity() override;
 
+  void onExit() override;
   void loop() override;
   void prepareForSleep() override;
   void render(RenderLock&& lock) override;

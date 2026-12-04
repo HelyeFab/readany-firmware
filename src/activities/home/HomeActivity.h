@@ -1,94 +1,77 @@
 #pragma once
-#include <functional>
+#include <array>
+#include <cstdint>
+#include <string>
 #include <vector>
 
-#include "./FileBrowserActivity.h"
 #include "RecentBooksStore.h"
 #include "activities/Activity.h"
-#include "components/CoverGridHomeUi.h"
 #include "util/ButtonNavigator.h"
 
 struct Rect;
 
+// ReadAny mobile home: header, hero line, continue card, recent row, tab bar.
 class HomeActivity final : public Activity {
-  std::unique_ptr<CoverGridHomeUi> coverGridUi;
+ public:
+  static constexpr int RECENT_SLOTS = 4;
+  static constexpr int TAB_COUNT = 2;
+  enum class Section : uint8_t { Card, Recent, Tabs };
+  enum class Tab : uint8_t { Library, Settings };
+
+ private:
   ButtonNavigator buttonNavigator;
-  int selectorIndex = 0;
-  bool recentsLoading = false;
-  bool recentsLoaded = false;
+  Section focus = Section::Card;
+  int recentIndex = 0;  // Focused cover in the recent row.
+  int tabIndex = 0;     // Focused tab while the tab bar has focus.
+  bool coversLoaded = false;
   bool firstRenderDone = false;
-  bool hasOpdsServers = false;
-  bool hasPlugins = false;
-  // The home "library" slot (index 2) shows Plugins while the plugin system is
-  // enabled, otherwise OPDS when a server is configured. NONE hides the slot.
-  // NetworkModeSelectionActivity lists OPDS in exactly the other cases.
-  HomeMenuItem slotItem() const {
-    if (hasPlugins) return HomeMenuItem::PLUGINS;
-    return hasOpdsServers ? HomeMenuItem::OPDS_BROWSER : HomeMenuItem::NONE;
-  }
-  bool hasContinueReading = false;
-  int continueReadingProgress = -1;
-  bool coverRendered = false;      // Track if cover has been rendered once
-  bool coverBufferStored = false;  // Track if cover buffer is stored
-  uint8_t* coverBuffer = nullptr;  // HomeActivity's own buffer for cover image
-  size_t coverBufferSize = 0;      // Bytes allocated to coverBuffer
-  // Output polarity the snapshot was taken in (night mode stores images pre-inverted).
-  bool coverBufferInverted = false;
-  // Logical rect last passed to drawRecentBookCover. The cover snapshot only
-  // needs to cover this region, not the entire framebuffer, so we cache the
-  // tile instead of all 48 KB. Set in render() before the call.
+
+  // recentBooks[0] is the continue card; [1..RECENT_SLOTS] fill the recent row.
+  std::vector<RecentBook> recentBooks;
+  int continueProgress = -1;  // Whole percent, -1 when never opened.
+  int libraryBookCount = -1;  // -1 hides the header count.
+
+  // Text and thumb paths prepared outside draw so the draw pass never allocates.
+  std::array<std::string, 2> cardTitleLines;
+  std::array<std::array<std::string, 2>, RECENT_SLOTS> recentTitleLines;
+  std::array<std::string, 1 + RECENT_SLOTS> thumbPaths;
+  char bookCountText[24] = {};
+  char percentText[8] = {};
+
+  // Cover snapshot: all cover slots share one region, drawn once from SD.
+  bool coverRendered = false;
+  bool coverBufferInverted = false;  // Night mode stores images pre-inverted.
+  uint8_t* coverBuffer = nullptr;
+  size_t coverBufferSize = 0;
   int coverRectX = 0;
   int coverRectY = 0;
   int coverRectW = 0;
   int coverRectH = 0;
-  std::vector<RecentBook> recentBooks;
+
   const HomeMenuItem initialMenuItem;
   const bool cleanInitialRefresh;
 
-  // Convert HomeMenuItem to menu index (used in onEnter)
-  static int menuItemToIndex(HomeMenuItem item, HomeMenuItem slot) {
-    int i = 0;
-    if (item == HomeMenuItem::FILE_BROWSER) return i;
-    ++i;
-    if (item == HomeMenuItem::LIBRARY) return i;
-    ++i;
-    if (slot != HomeMenuItem::NONE && item == slot) return i;
-    if (item == HomeMenuItem::PLUGINS) return 0;
-    if (slot != HomeMenuItem::NONE) ++i;
-    // File Transfer also opens the OPDS browser, so it returns there without its slot.
-    if (item == HomeMenuItem::FILE_TRANSFER || item == HomeMenuItem::OPDS_BROWSER) return i;
-    ++i;
-    if (item == HomeMenuItem::SETTINGS_MENU) return i;
-    return 0;
-  }
+  int recentCount() const;
+  static bool tabEnabled(Tab tab);
+  void moveTab(int dir);
+  void activateFocus();
+  void activateTab(Tab tab);
 
-  // Convert menu index to HomeMenuItem (used in loop)
-  static HomeMenuItem indexToMenuItem(int idx, HomeMenuItem slot) {
-    int i = 0;
-    if (idx == i++) return HomeMenuItem::FILE_BROWSER;
-    if (idx == i++) return HomeMenuItem::LIBRARY;
-    if (slot != HomeMenuItem::NONE && idx == i++) return slot;
-    if (idx == i++) return HomeMenuItem::FILE_TRANSFER;
-    if (idx == i) return HomeMenuItem::SETTINGS_MENU;
-    return HomeMenuItem::NONE;
-  }
-  void onRecentBookSelected(const std::string& path);
-  void onFileBrowserOpen();
-  void onLibraryOpen();
-  void onSettingsOpen();
-  void onFileTransferOpen();
-  void onOpdsBrowserOpen();
-  void onPluginsOpen();
+  void loadLibraryCount();
+  void ensureThumb(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
+  void loadCovers();
+  void prepareText();
 
-  int getMenuItemCount() const;
-  bool storeCoverBuffer();    // Store frame buffer for cover image
-  bool restoreCoverBuffer();  // Restore frame buffer from stored cover
-  void freeCoverBuffer();     // Free the stored cover buffer
-  void loadRecentBooks(int maxBooks);
-  void loadRecentCovers(int coverHeight);
-  void fillCoverGridFromLibrary();
-  void resolveGridCoverPaths();
-  void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);
+  void drawCovers();
+  void drawHeader() const;
+  void drawCard() const;
+  void drawHero() const;
+  void drawRecent() const;
+  void drawTabs() const;
+
+  bool storeCoverBuffer();
+  bool restoreCoverBuffer();
+  void freeCoverBuffer();
 
  public:
   explicit HomeActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
