@@ -1,5 +1,7 @@
 #include "CrossPointWebServer.h"
 
+#include "readany/ReadAnyBuild.h"
+
 #include <ArduinoJson.h>
 #include <BoardConfig.h>
 #include <BookKey.h>
@@ -742,6 +744,7 @@ void CrossPointWebServer::handleStatus() const {
 
   JsonDocument doc;
   doc["version"] = CROSSPOINT_VERSION;
+  doc["name"] = readanybuild::NAME;
   doc["firmwareFamily"] = firmwareidentity::FAMILY;
   doc["pluginApi"] = firmwareidentity::PLUGIN_API_VERSION;
   doc["pluginCapabilities"] = firmwareidentity::PLUGIN_CAPABILITIES;

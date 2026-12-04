@@ -16,14 +16,28 @@
 #include <string>
 
 #include "FirmwareBoardTag.h"
+#include "readany/ReadAnyBuild.h"
 #include "FirmwareFlasher.h"
 
 namespace {
-constexpr char latestReleaseUrl[] = "https://api.github.com/repos/crosspoint-reader/crosspoint-reader/releases/latest";
+// Never a literal upstream URL: see src/readany/ReadAnyBuild.h. An empty repo
+// means this firmware has no release channel of its own, so there is nothing
+// safe to update to.
+std::string releaseUrl() {
+  if (readanybuild::UPDATE_REPO[0] == '\0') return {};
+  return std::string("https://api.github.com/repos/") + readanybuild::UPDATE_REPO + "/releases/latest";
+}
 }  // namespace
 
 OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
   LOG_DBG("OTA", "Checking for update (current: %s)", CROSSPOINT_VERSION);
+  const std::string latestReleaseUrl = releaseUrl();
+  if (latestReleaseUrl.empty()) {
+    // No ReadAny release repository configured: refuse rather than offering the
+    // upstream CrossPoint image, which would replace this firmware.
+    LOG_INF("OTA", "Update check disabled: no ReadAny release repository configured");
+    return HTTP_ERROR;
+  }
 
   // Stream the ~32KB release JSON straight into the parser as it arrives.
   // Buffering the whole body in a std::string would add a growing allocation
